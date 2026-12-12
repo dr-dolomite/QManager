@@ -226,8 +226,10 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
             [ -n "$_ip6" ] && uci add_list dhcp.lan_dns.server="$_ip6"
         done
 
-        # Apply IPv6: clear any prior list, then rebuild from provided entries
+        # Apply IPv6: set dnsv6_mode to '3' to allow custom DNSv6, clear any prior list, then rebuild from provided entries
         # Always targets dhcp.lan — odhcpd reads RA/DHCPv6 DNS from that section
+        uci set qcmap_current_lan_config.lan.dnsv6_mode='3'
+        uci commit qcmap_current_lan_config
         uci -q delete dhcp.lan.dns
         v6_list=""
         for _dns6 in "$dns1v6" "$dns2v6"; do
@@ -287,8 +289,11 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
         # resolv-file (/tmp/resolv.conf.d/resolv.conf.lan.auto, carrier DNS)
         uci -q delete dhcp.lan_dns.server
 
+        # Set dnsv6_mode to '2' to use carrier DNSv6
         # Clear IPv6 DNS list — clients fall back to router-as-RDNSS (carrier default)
         # Carrier IPv6 is not captured from resolv.conf.auto (IPv4-only source)
+        uci set qcmap_current_lan_config.lan.dnsv6_mode='2'
+        uci commit qcmap_current_lan_config
         uci -q delete dhcp.lan.dns
 
         uci commit dhcp
