@@ -1,5 +1,20 @@
 # QManager
 
+> [!IMPORTANT]
+> Development has moved, see the English notice in [README.en.md](README.en.md).
+>
+> **Pengembangan telah pindah.** QManager untuk OpenWRT pada RM551E-GL sekarang dikembangkan
+> di monorepo QManager, bersama edisi QManager lainnya. Repositori ini tetap menjadi tempat
+> publik untuk rilis RM551E: setiap rilis baru tetap diterbitkan di sini, sehingga perintah
+> instalasi, pembaruan di dalam aplikasi, dan unduhan rilis tetap berfungsi seperti
+> sebelumnya. Untuk saat ini monorepo tersebut masih privat dan nanti akan dibuka untuk
+> publik.
+>
+> Silakan tetap melaporkan masalah di sini. Pull request tidak dapat lagi digabungkan di
+> repositori ini. Pull request yang masih terbuka akan ditinjau, dan perubahan yang diterima
+> akan diterapkan di monorepo dengan mencantumkan penulisnya, lalu disertakan pada rilis
+> berikutnya.
+
 <div align="center">
   <img src="public/qmanager-logo.svg" alt="QManager Logo" width="120" />
   <h3>Antarmuka GUI modern untuk manajemen modem Quectel</h3>
