@@ -743,6 +743,10 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
                 cgi_error "daemon_start_failed" "Could not start tailscale daemon"
                 exit 0
             fi
+            # The daemon was just started here, so settle exit-node forwarding
+            if ts_net_owned && ts_net_enabled; then
+                ( ts_net_boot_settle 30 ) >/dev/null 2>&1 </dev/null &
+            fi
         fi
 
         # Auto-enable boot persistence on connect for the OFFICIAL variant so
@@ -881,6 +885,9 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
         if is_daemon_running; then
             qlog_info "Tailscale daemon started"
             ts_net_prep
+            if ts_net_owned && ts_net_enabled; then
+                ( ts_net_boot_settle 30 ) >/dev/null 2>&1 </dev/null &
+            fi
             cgi_success
         else
             cgi_error "start_failed" "Failed to start tailscale daemon"
@@ -1045,6 +1052,9 @@ if [ "$REQUEST_METHOD" = "POST" ]; then
             exit 0
         fi
         qlog_info "Exit-node advertising set to $exit_node_enabled"
+        if ts_net_owned && ts_net_enabled && ts_net_ensure_zone; then
+            TS_FW_RELOAD_PENDING=1
+        fi
         cgi_success
         exit 0
     fi
