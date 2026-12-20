@@ -52,6 +52,10 @@ start() {
     ts_net_apply
     qlog_init "qmanager_tailscale_net"
     qlog_info "Applied: $(ts_net_status_json)"
+
+    # tailscaled is usually not answering yet at this point; finish the
+    # exit-node forwarding once it is. Detached so boot is never blocked.
+    ( ts_net_boot_settle 60 ) >/dev/null 2>&1 &
 }
 
 # Teardown on stop would cut the tunnel on every service reload; removal is
