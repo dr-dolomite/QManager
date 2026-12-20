@@ -1032,6 +1032,12 @@ _ts_update_body() {
     ts_drop_backup
     if command -v ts_net_enabled >/dev/null 2>&1 && ts_net_enabled; then
         ts_net_ensure_rules
+        # The daemon was restarted above; once it answers, converge the zone and
+        # the tailscale->wan forwarding (ip rules are already in place).
+        if [ -z "$hc_mode" ] && command -v ts_net_boot_settle >/dev/null 2>&1 \
+            && ts_net_owned; then
+            ts_net_boot_settle 30
+        fi
     fi
     ts_progress complete "Tailscale updated to $TS_STAGE_VER"
     return 0

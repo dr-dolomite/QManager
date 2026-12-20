@@ -32,7 +32,7 @@ _TS_NET_LOADED=1
 
 TS_NET_ZONE="tailscale"
 TS_NET_DEV="tailscale0"
-TS_NET_PREF="1990"
+TS_NET_PREF="990"
 TS_NET_TABLE="52"
 TS_NET_V4="100.64.0.0/10"
 TS_NET_V6="fd7a:115c:a1e0::/48"
@@ -63,6 +63,92 @@ ts_net_tiny_installed() {
 # rc 0 when QManager owns reachability (anything but the Tiny build).
 ts_net_owned() {
     ! ts_net_tiny_installed
+}
+
+# _ts_net_query_status JQ_PATH [STATUS_JSON]
+# Prints the value at JQ_PATH (e.g. .Self.ExitNodeOption) from
+# `tailscale status --json`, or nothing when it is null/absent.
+# rc 0 = the value was read; rc 1 = tailscale is missing, the daemon gave no
+# usable JSON, or the jq path failed.
+# Optional $2: an already-fetched status payload, so callers that hold
+# $status_json do not query the daemon a second time.
+_ts_net_query_status() {
+    local path
+    local status_json
+    local value
+    path="$1"
+    status_json="$2"
+    [ -n "$path" ] || return 1
+    if [ -z "$status_json" ]; then
+        command -v tailscale >/dev/null 2>&1 || return 1
+        if command -v timeout >/dev/null 2>&1; then
+            status_json=$(timeout 5 tailscale status --json 2>/dev/null)
+        else
+            status_json=$(tailscale status --json 2>/dev/null)
+        fi
+    fi
+    [ -n "$status_json" ] || return 1
+    value=$(printf '%s' "$status_json" | jq -r "$path // empty" 2>/dev/null) || return 1
+    printf '%s\n' "$value"
+}
+
+# rc 0 if a zone named $1 exists.
+_ts_net_zone_named() {
+    local i
+    local name
+    i=0
+    while name=$(uci -q get "firewall.@zone[$i].name"); do
+        [ "$name" = "$1" ] && return 0
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# rc 0 = advertised, 1 = not advertised, 2 = unknown (daemon not ready).
+# Primary source: local prefs (`tailscale debug prefs`, .AdvertiseRoutes holds
+# 0.0.0.0/0 when --advertise-exit-node is set, approved or not).
+# Fallback, used only when prefs are unreadable: .Self.ExitNodeOption from
+# `tailscale status --json`. That field means offered AND approved, so true
+# proves "advertised", while false/empty proves nothing and stays rc 2.
+_ts_net_exit_node_advertised() {
+    local prefs
+    command -v tailscale >/dev/null 2>&1 || return 2
+
+    if command -v timeout >/dev/null 2>&1; then
+        prefs=$(timeout 5 tailscale debug prefs 2>/dev/null)
+    else
+        prefs=$(tailscale debug prefs 2>/dev/null)
+    fi
+
+    if [ -n "$prefs" ] && printf '%s' "$prefs" | jq -e 'type == "object"' >/dev/null 2>&1; then
+        if printf '%s' "$prefs" | jq -e \
+            '(.AdvertiseRoutes // []) | index("0.0.0.0/0") != null' >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
+    fi
+
+    # Prefs unreadable (daemon not ready, or `debug prefs` changed shape).
+    if [ "$(_ts_net_query_status .Self.ExitNodeOption 2>/dev/null)" = "true" ]; then
+        return 0
+    fi
+    return 2
+}
+
+# Wait up to $1 seconds (default 60) for tailscaled to report its prefs.
+# rc 0 = daemon answered (advertised or not), rc 1 = timed out.
+_ts_net_wait_prefs() {
+    local n
+    local rc
+    n=0
+    while [ "$n" -lt "${1:-60}" ]; do
+        _ts_net_exit_node_advertised
+        rc=$?
+        [ "$rc" -ne 2 ] && return 0
+        sleep 1
+        n=$((n + 1))
+    done
+    return 1
 }
 
 # Index of the zone named $TS_NET_ZONE, or nothing.
@@ -119,6 +205,28 @@ _ts_net_fwd_add() {
     uci set "firewall.@forwarding[-1].dest=$2"
 }
 
+# Deletes every forwarding src=$1 dest=$2. rc 0 = removed something.
+_ts_net_fwd_del() {
+    local i
+    local src
+    local dest
+    local fwd
+    local idx
+    local removed
+    i=0
+    fwd=""
+    removed=1
+    while src=$(uci -q get "firewall.@forwarding[$i].src"); do
+        dest=$(uci -q get "firewall.@forwarding[$i].dest")
+        [ "$src" = "$1" ] && [ "$dest" = "$2" ] && fwd="$i $fwd"
+        i=$((i + 1))
+    done
+    for idx in $fwd; do
+        uci -q delete "firewall.@forwarding[$idx]" && removed=0
+    done
+    return "$removed"
+}
+
 # UCI only, commits, never reloads. rc 0 = changed, 1 = no change (or failure).
 # A foreign zone that already lists tailscale0 is left exactly as it is.
 ts_net_ensure_zone() {
@@ -141,6 +249,19 @@ ts_net_ensure_zone() {
         fi
         if ! _ts_net_fwd_present lan "$TS_NET_ZONE"; then
             _ts_net_fwd_add lan "$TS_NET_ZONE" && changed=1
+        fi
+        if _ts_net_zone_named wan; then
+            _ts_net_exit_node_advertised
+            case $? in
+                0)
+                    if ! _ts_net_fwd_present "$TS_NET_ZONE" wan; then
+                        _ts_net_fwd_add "$TS_NET_ZONE" wan && changed=1
+                    fi
+                    ;;
+                1)
+                    _ts_net_fwd_del "$TS_NET_ZONE" wan && changed=1
+                    ;;
+            esac
         fi
     fi
     if [ "$changed" = "1" ]; then
@@ -265,6 +386,16 @@ ts_net_teardown() {
         ipset del mwan3_connected_ipv4 "$TS_NET_V4" >/dev/null 2>&1
     fi
     return 0
+}
+
+# Boot second pass: once the daemon is readable, converge zone + forwardings.
+ts_net_boot_settle() {
+    if _ts_net_wait_prefs "${1:-60}"; then
+        ts_net_apply
+        _ts_net_log "boot settle: applied after daemon became readable"
+    else
+        _ts_net_log "boot settle: tailscaled not readable, left as is"
+    fi
 }
 
 ts_net_status_json() {
