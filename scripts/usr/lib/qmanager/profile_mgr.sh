@@ -730,6 +730,100 @@ usb_mode_supports_mpdn() {
     esac
 }
 
+# mpdn_read_rule0
+# Echoes rule 0 as reported: <pdp>,<vlan>,<ippt_mode>,<auto>[,"<info>"]
+# Returns 1 if the modem did not answer with a rule 0 line.
+mpdn_read_rule0() {
+    local raw line
+    raw=$(qcmd 'AT+QMAP="MPDN_rule"' 2>/dev/null)
+    case "$raw" in
+        *OK*) ;;
+        *) return 1 ;;
+    esac
+    line=$(printf '%s\n' "$raw" | tr -d '\r ' | sed -n 's/^+QMAP:"MPDN_rule",0,//Ip' | head -1)
+    case "$line" in
+        [0-9]*,[0-9]*,[0-9]*,[0-9]*) printf '%s' "$line" ;;
+        *) return 1 ;;
+    esac
+}
+
+# mpdn_get_ippt_mac
+# Echoes the saved IP Passthrough target MAC, or returns 1 if there is none.
+# Needed because some firmware leaves the MAC out of the MPDN_rule reply.
+# Order: the modem's own LAN config, then the IP Passthrough page's config.
+mpdn_get_ippt_mac() {
+    local mac
+    for mac in \
+        "$(uci -q show qcmap_lan 2>/dev/null | sed -n "s/^[^=]*\.ippt_mac_addr='\{0,1\}\([^']*\)'\{0,1\}\$/\1/p" | head -1)" \
+        "$(jq -r '.mac // empty' /etc/qmanager/ippt_config.json 2>/dev/null)"
+    do
+        [ "$mac" = "00:00:00:00:00:00" ] && continue
+        if printf '%s\n' "$mac" | grep -qE '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'; then
+            printf '%s' "$mac"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# mpdn_set_rule0 <pdp>
+# Points MPDN rule 0 at PDP context <pdp> and keeps its VLAN and IP Passthrough
+# settings (mode and target MAC).
+# The modem can refuse a new rule 0 while one is set, so the old rule is
+# released first. A bare release followed by a reboot bricks the modem until
+# firmware reflash, so everything is read and built BEFORE the release, and
+# nothing is sent if a needed value is missing.
+# The new rule is tried twice, then the old rule, then the plain default rule.
+# Returns 0 if rule 0 reads back as the new rule, 1 otherwise.
+mpdn_set_rule0() {
+    local old tail mac rule now resp n replies
+    if ! old=$(mpdn_read_rule0); then
+        qlog_error "MPDN rule 0 could not be read, leaving it unchanged" 2>/dev/null
+        return 1
+    fi
+
+    # <vlan>,<ippt_mode>,<auto>[,"<info>"]
+    tail="${old#*,}"
+    case "$(printf '%s' "$tail" | cut -d, -f2):$tail" in
+        0:*) tail="0,0,1" ;;         # no passthrough
+        *,*,*,\"?*\") ;;             # passthrough, target reported
+        *)
+            if ! mac=$(mpdn_get_ippt_mac); then
+                qlog_error "IP Passthrough is on but its target MAC is unknown, leaving MPDN rule 0 unchanged" 2>/dev/null
+                return 1
+            fi
+            tail="$(printf '%s' "$tail" | cut -d, -f1-3),\"$mac\""
+            ;;
+    esac
+    old="${old%%,*},$tail"
+    [ "${old%%,*}" = "0" ] && old="1,0,0,1"    # rule 0 was empty
+
+    # !!! DO NOT INSERT ANYTHING BETWEEN THE RELEASE AND THE FIRST RE-SET !!!
+    # Replies are collected and logged only once a rule is set.
+    replies="release: $(qcmd 'AT+QMAP="MPDN_rule",0' 2>&1)"
+    n=0
+    for rule in "$1,$tail" "$1,$tail" "$old" "1,0,0,1"; do
+        n=$((n + 1))
+        resp=$(qcmd "AT+QMAP=\"MPDN_rule\",0,$rule" 2>&1)
+        replies="$replies | try $n, PDP ${rule%%,*}: $resp"
+        case "$resp" in
+            *OK*) break ;;
+        esac
+    done
+
+    now=$(mpdn_read_rule0)
+    replies=$(printf '%s' "$replies" | tr -s '\r\n' '  ' | sed -E 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/<MAC>/g')
+    qlog_info "MPDN rule 0 replies: $replies" 2>/dev/null
+
+    # The rule that is there now decides, in case an accepted set timed out.
+    case "$now" in
+        "$1,$(printf '%s' "$tail" | cut -d, -f1-3)"*) return 0 ;;
+        ""|0,*) qlog_error "MPDN RULE 0 IS EMPTY OR UNREADABLE. DO NOT REBOOT: set it with AT+QMAP=\"MPDN_rule\",0,1,0,0,1 first" 2>/dev/null ;;
+        *) qlog_error "MPDN rule for PDP $1 refused, rule 0 is now PDP ${now%%,*}" 2>/dev/null ;;
+    esac
+    return 1
+}
+
 # mpdn_apply_verizon
 # Configures MPDN rule 0 to route through PDP context 3 (Verizon requirement).
 # Idempotent: skips if already on PDP 3.
@@ -744,7 +838,7 @@ mpdn_apply_verizon() {
     fi
 
     qlog_info "Applying Verizon MPDN rule: PDP context 3" 2>/dev/null
-    qcmd 'AT+QMAP="mpdn_rule",0,3,0,0,1' >/dev/null 2>&1
+    mpdn_set_rule0 3 || return 1
 
     sleep 1
 
@@ -761,19 +855,12 @@ mpdn_apply_verizon() {
 
 # mpdn_revert_to_default
 # Reverts MPDN rule 0 back to PDP context 1 (modem default).
-# IMPORTANT: release and re-set are issued back-to-back with NO sleep between
-# them. The modem must never be left in a bare-released state — doing so
-# requires a firmware re-flash to recover.
-# Returns 0 on success, 1 if verification fails (but the release+re-set pair
-# is always sent regardless of the verification outcome).
+# IP Passthrough, if configured, is kept (see mpdn_set_rule0).
+# Returns 0 on success, 1 if the rule was refused or verification fails.
 mpdn_revert_to_default() {
     qlog_info "Reverting MPDN rule to PDP context 1 (default)" 2>/dev/null
 
-    # Release then immediately re-pin — NO sleep between (firmware quirk).
-    qcmd 'AT+QMAP="mpdn_rule",0' >/dev/null 2>&1
-    # !!! DO NOT INSERT ANYTHING BETWEEN THESE TWO LINES !!!
-    # A bare release followed by reboot bricks the modem until firmware reflash.
-    qcmd 'AT+QMAP="mpdn_rule",0,1,0,0,1' >/dev/null 2>&1
+    mpdn_set_rule0 1 || return 1
 
     sleep 1
 
